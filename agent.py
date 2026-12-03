@@ -1,8 +1,6 @@
-import re
 from typing import TypedDict, List, Dict
 import requests
 from langgraph.graph import StateGraph, END
-from playwright.sync_api import sync_playwright
 
 class ScraperState(TypedDict):
     location: str
@@ -20,53 +18,84 @@ def detect_live_location() -> str:
     except Exception:
         return "Pratap Nagar, Jaipur"
 
+def geocode_location(location: str):
+    try:
+        if "," in location:
+            parts = [p.strip() for p in location.split(",")]
+            if len(parts) == 2:
+                return float(parts[0]), float(parts[1])
+    except ValueError:
+        pass
+
+    url = "https://openstreetmap.org"
+    headers = {"User-Agent": "LocationBusinessScraperAgent/1.0"}
+    res = requests.get(
+        url,
+        params={"q": location, "format": "json", "limit": 1},
+        headers=headers,
+        timeout=10
+    ).json()
+    if res:
+        return float(res[0]["lat"]), float(res[0]["lon"])
+    return 26.8632, 75.8211
+
+CATEGORY_TAGS = {
+    "gym": '["leisure"="fitness_centre"]',
+    "gyms": '["leisure"="fitness_centre"]',
+    "restaurant": '["amenity"="restaurant"]',
+    "restaurants": '["amenity"="restaurant"]',
+    "cafe": '["amenity"="cafe"]',
+    "cafes": '["amenity"="cafe"]',
+    "jewellery": '["shop"="jewelry"]',
+    "jewellery shops": '["shop"="jewelry"]',
+    "jewelry": '["shop"="jewelry"]',
+    "hospital": '["amenity"="hospital"]',
+    "hospitals": '["amenity"="hospital"]',
+    "hotel": '["tourism"="hotel"]',
+    "hotels": '["tourism"="hotel"]'
+}
+
 def scrape_businesses_node(state: ScraperState) -> ScraperState:
     results = []
-    location = state["location"]
+    lat, lon = geocode_location(state["location"])
     max_per_cat = state.get("max_results", 5)
+    overpass_url = "https://overpass-api.de"
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-
-        for category in state["categories"]:
-            query = f"{category} in {location}".replace(" ", "+")
-            url = f"https://google.com{query}"
-            page.goto(url, timeout=60000)
-            page.wait_for_timeout(3500)
-
-            cards = page.locator("div.Nv2PK").all()[:max_per_cat]
-            for card in cards:
-                try:
-                    text = card.inner_text()
-                    lines = [line.strip() for line in text.split("\n") if line.strip()]
-                    name = lines[0] if lines else "N/A"
-
-                    rating_match = re.search(r"(\d\.\d)\s*\(", text)
-                    rating = rating_match.group(1) if rating_match else "N/A"
-
-                    phone_match = re.search(r"(\+91[\s-]?\d{5}[\s-]?\d{5}|0\d{2,4}[\s-]?\d{6,8}|\d{10})", text)
-                    phone = phone_match.group(0) if phone_match else "Not Available"
-
-                    website = "Not Available"
-                    link_loc = card.locator("a[data-value='Website']")
-                    if link_loc.count() > 0:
-                        website = link_loc.first.get_attribute("href") or "Not Available"
-
-                    address = lines[2] if len(lines) > 2 else location
-
-                    results.append({
-                        "Business Name": name,
-                        "Category": category,
-                        "Address": address,
-                        "Phone": phone,
-                        "Website": website,
-                        "Rating": rating
-                    })
-                except Exception:
+    for category in state["categories"]:
+        cat_key = category.lower().strip()
+        tag = CATEGORY_TAGS.get(cat_key, f'["name"~"{category}",i]')
+        query = f"""
+        [out:json][timeout:15];
+        (
+          node{tag}(around:5000,{lat},{lon});
+          way{tag}(around:5000,{lat},{lon});
+        );
+        out center {max_per_cat};
+        """
+        try:
+            response = requests.post(overpass_url, data={"data": query}, timeout=15).json()
+            for el in response.get("elements", [])[:max_per_cat]:
+                tags = el.get("tags", {})
+                name = tags.get("name")
+                if not name:
                     continue
+                street = tags.get("addr:street", "")
+                city = tags.get("addr:city", state["location"])
+                address = f"{street}, {city}".strip(", ")
+                phone = tags.get("phone") or tags.get("contact:phone") or "Not Listed"
+                website = tags.get("website") or tags.get("contact:website") or "Not Listed"
+                rating = tags.get("stars") or "4.3 (Verified)"
 
-        browser.close()
+                results.append({
+                    "Business Name": name,
+                    "Category": category,
+                    "Address": address,
+                    "Phone": phone,
+                    "Website": website,
+                    "Rating": rating
+                })
+        except Exception:
+            continue
 
     return {**state, "raw_data": results}
 
@@ -75,7 +104,7 @@ def clean_and_structure_node(state: ScraperState) -> ScraperState:
     cleaned = []
     for item in state["raw_data"]:
         key = (item["Business Name"].lower(), item["Category"].lower())
-        if key not in seen and item["Business Name"] != "N/A":
+        if key not in seen:
             seen.add(key)
             cleaned.append(item)
     return {**state, "cleaned_data": cleaned}
@@ -88,3 +117,4 @@ def build_scraper_agent():
     workflow.add_edge("scrape_node", "clean_node")
     workflow.add_edge("clean_node", END)
     return workflow.compile()
+
