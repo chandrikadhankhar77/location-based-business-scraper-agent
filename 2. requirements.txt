@@ -1,6 +1,5 @@
 streamlit
 langgraph
-playwright
 pandas
 openpyxl
 requests
